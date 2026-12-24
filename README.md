@@ -19,16 +19,11 @@ Live Demo: **[https://vannak180.github.io/momify/](https://vannak180.github.io/m
   - Any file larger than **18 MB** is automatically downsampled to **16 kHz Mono** and compressed to **32 kbps MP3** (`_compressed.mp3`) right in your browser using [`lamejs`](https://github.com/zhuker/lamejs).
   - If `lamejs` fails to load (e.g., offline or blocked CDN), MoMify gracefully falls back to **16 kHz Mono 16-bit PCM WAV** via the Web Audio API (`OfflineAudioContext`).
   - Displays a live progress bar comparing original size vs. compressed size before upload.
-- **Smart Gemini Audio-to-MoM Pipeline**
-  - Small files (`≤ 18 MB`, cumulative inline budget `≤ 18 MB`) use inline Base64 `inlineData`.
-  - Larger files (`> 18 MB` or exceeding the inline budget) use the **Gemini Files API resumable upload** protocol and poll until `ACTIVE`.
-  - Generates structured Minutes of Meeting in JSON:
-    - Meeting Overview (Title, Date/Time, Venue, Organizers, Attendees)
-    - Executive Summary
-    - Key Discussion Points
-    - Decisions Made
-    - Action Items table (Task, Owner, Due Date, Status)
-    - Risks, Open Questions, and Next Steps
+- **Two-Stage Deep Extraction & Executive Synthesis Pipeline**
+  - **Stage 1 (Per-Recording Deep Extraction):** Processes each uploaded file individually in chronological order with `[MM:SS]` timestamps, speaker/title attributions, exact statistics, Q&A exchanges, decisions, and action items (`thinkingLevel: "MEDIUM"`). Files API uploads are auto-deleted right after extraction.
+  - **Stage 2 (Executive Master Synthesis):** Combines all chronological part notes into a single boardroom-ready structured JSON MoM (`thinkingLevel: "HIGH"`), preserving speaker/timestamp tags and attaching a collapsible **Chronological Part Notes** appendix.
+  - Small files (`≤ 18 MB` after Base64 sizing) use inline `inlineData`; larger files use the **Gemini Files API resumable upload** protocol and poll until `ACTIVE`.
+  - Automatic retry + cross-model fallback chain (`gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite`) handles temporary `HTTP 503`/`429` spikes.
 - **Multilingual Output (Khmer, English, Chinese)**
   - Output options:
     - **Khmer (`ភាសាខ្មែរ`)**
@@ -61,7 +56,8 @@ Live Demo: **[https://vannak180.github.io/momify/](https://vannak180.github.io/m
 | --- | --- |
 | `gemini-3.8-flash` (default) | Fast, recommended transcription and structured MoM generation (Free Tier available) |
 | `gemini-4-hydrogen` | Gemini 4 accuracy for complex multi-speaker meetings and code-switching (Free Tier available) |
-| `gemini-3.5-flash-lite` | Ultra-fast, lightweight processing (available in Settings) |
+| `gemini-3.6-flash` | Balanced speed & reasoning fallback (available in Settings) |
+| `gemini-3.5-flash-lite` | Ultra-fast, lightweight processing (quick-select pill & automatic fallback) |
 | `gemini-2.5-flash` (legacy) | Available in Settings for existing API users only (`gemini-2.5-pro` is deprecated by Google) |
 
 ---
