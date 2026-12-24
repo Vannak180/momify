@@ -3349,7 +3349,8 @@
           401: 'Invalid or missing Gemini API key.',
           403: 'Access denied. Verify your API key permissions and quota.',
           404: 'Selected Gemini model was not found for this API key.',
-          429: 'Rate limit or quota exceeded. Wait a moment and retry.'
+          429: 'Rate limit or quota exceeded. Wait a moment and retry.',
+          503: 'Gemini model is temporarily experiencing high demand. Retry shortly or use 3.8 Flash.'
         };
         const hint = statusHints[response.status] || fallbackLabel;
         return new Error(`${hint} (HTTP ${response.status})${detail ? ` — ${detail}` : ''}`);
@@ -3586,6 +3587,17 @@
         el.pipelineBadge.textContent = badge;
       }
 
+      const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+      function sleep(ms) {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
+      }
+
+      function getModelFallbackChain(primaryModel) {
+        const candidates = [primaryModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+        return candidates.filter((m, idx) => m && candidates.indexOf(m) === idx);
+      }
+
       async function callGenerateContent(targetModel, parts, apiKey) {
         return fetch(
           `${API_BASE}/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`,
@@ -3604,6 +3616,74 @@
             })
           }
         );
+      }
+
+      async function generateContentWithResilience(primaryModel, parts, apiKey, onStatus) {
+        const chain = getModelFallbackChain(primaryModel);
+        let had404 = false;
+
+        for (let mIdx = 0; mIdx < chain.length; mIdx++) {
+          const targetModel = chain[mIdx];
+          const shortName = MODEL_SHORT[targetModel] || targetModel;
+          const isPrimary = mIdx === 0;
+          const delays = isPrimary ? [4000, 8000] : [4000];
+          const maxAttempts = delays.length + 1;
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const res = await callGenerateContent(targetModel, parts, apiKey);
+
+            if (res.ok) {
+              return {
+                response: res,
+                usedModel: targetModel,
+                fellBack: targetModel !== primaryModel,
+                had404
+              };
+            }
+
+            if (res.status === 404) {
+              had404 = true;
+              const nextModel = chain[mIdx + 1];
+              if (nextModel && onStatus) {
+                onStatus(`${shortName} unavailable — switching to ${MODEL_SHORT[nextModel] || nextModel}…`, 80 + mIdx * 3);
+              }
+              break;
+            }
+
+            if (TRANSIENT_HTTP_STATUSES.has(res.status)) {
+              if (attempt < maxAttempts) {
+                const delayMs = delays[attempt - 1];
+                const delaySec = Math.round(delayMs / 1000);
+                if (onStatus) {
+                  onStatus(`${shortName} busy (HTTP ${res.status}) — retrying in ${delaySec}s (${attempt}/${maxAttempts})…`, 78 + Math.min(8, attempt * 2 + mIdx * 2));
+                }
+                await sleep(delayMs);
+                continue;
+              }
+              const nextModel = chain[mIdx + 1];
+              if (nextModel && onStatus) {
+                onStatus(`${shortName} busy (HTTP ${res.status}) — switching to ${MODEL_SHORT[nextModel] || nextModel}…`, 82 + mIdx * 3);
+                break;
+              }
+              return {
+                response: res,
+                usedModel: targetModel,
+                fellBack: targetModel !== primaryModel,
+                had404
+              };
+            }
+
+            // Non-retryable client error (e.g. 400, 401, 403)
+            return {
+              response: res,
+              usedModel: targetModel,
+              fellBack: targetModel !== primaryModel,
+              had404
+            };
+          }
+        }
+
+        throw new Error('All configured Gemini models failed to respond.');
       }
 
       async function runPipeline() {
@@ -3763,22 +3843,21 @@
 
           parts.push({ text: promptLines.join('\n\n') });
 
-          let genRes = await callGenerateContent(model, parts, apiKey);
+          const { response: genRes, usedModel, had404 } = await generateContentWithResilience(
+            model,
+            parts,
+            apiKey,
+            (msg, pct) => setStepperState('analyze', { message: msg, pct, badge: 'Analyzing' })
+          );
 
-          if (genRes.status === 404 && model !== 'gemini-3.8-flash') {
-            model = 'gemini-3.8-flash';
-            syncModelPills(model);
+          if (had404 && usedModel !== model) {
+            model = usedModel;
+            syncModelPills(usedModel);
             try {
-              localStorage.setItem(STORAGE_KEYS.model, model);
+              localStorage.setItem(STORAGE_KEYS.model, usedModel);
             } catch {
               // ignore
             }
-            setStepperState('analyze', {
-              message: 'Model unavailable — switched to 3.8 Flash…',
-              pct: 80,
-              badge: 'Analyzing'
-            });
-            genRes = await callGenerateContent(model, parts, apiKey);
           }
 
           if (!genRes.ok) {
@@ -3803,10 +3882,10 @@
           state.currentLang = lang;
           state.isDemo = false;
 
-          renderMomDocument(parsedMom, lang, false);
+          renderMomDocument(parsedMom, lang, false, usedModel);
 
           setStepperState('complete', {
-            message: `Done — ${state.files.length} recording(s) synthesized.`,
+            message: `Done with ${MODEL_SHORT[usedModel] || usedModel} — ${state.files.length} recording(s) synthesized.`,
             pct: 100,
             badge: 'Complete',
             badgeType: 'sage'
@@ -3825,11 +3904,11 @@
           });
           showNotice(el.pipelineError, err?.message || 'An unexpected error occurred.', 'error');
         } finally {
-          if (uploadedRemoteFiles.length) {
-            await Promise.allSettled(uploadedRemoteFiles.map((name) => deleteUploadedFile(name, apiKey)));
-          }
           state.isProcessing = false;
           renderQueue();
+          if (uploadedRemoteFiles.length) {
+            Promise.allSettled(uploadedRemoteFiles.map((name) => deleteUploadedFile(name, apiKey)));
+          }
         }
       }
 
@@ -3897,7 +3976,7 @@
         return col;
       }
 
-      function renderMomDocument(mom, langCode, isDemo) {
+      function renderMomDocument(mom, langCode, isDemo, usedModel = '') {
         const L = LABELS[langCode] || LABELS.en;
 
         el.emptyState.hidden = true;
@@ -3906,7 +3985,9 @@
         el.docLangBadge.hidden = false;
 
         el.docStatusBadge.className = isDemo ? 'badge badge-ochre' : 'badge badge-sage';
-        el.docStatusBadge.textContent = isDemo ? 'Demo Preview' : 'Generated';
+        el.docStatusBadge.textContent = isDemo
+          ? 'Demo Preview'
+          : (usedModel ? `Generated · ${MODEL_SHORT[usedModel] || usedModel}` : 'Generated');
         el.docLangBadge.textContent = LANGUAGE_NAMES[langCode] || langCode;
 
         const container = el.momDocument;
