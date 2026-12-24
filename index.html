@@ -1440,18 +1440,47 @@
       color: var(--ink);
     }
 
-    .part-note-pre {
-      margin: 0;
+    .part-note-rich {
       font-family: var(--font-sans);
       font-size: 0.82rem;
       line-height: 1.65;
       color: var(--ink-secondary);
-      white-space: pre-wrap;
-      word-break: break-word;
       background: var(--surface-subtle);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 0.7rem 0.85rem;
+      padding: 0.75rem 0.9rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+      word-break: break-word;
+    }
+
+    .part-note-rich .note-heading {
+      margin: 0.45rem 0 0.1rem;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .part-note-rich .note-heading:first-child {
+      margin-top: 0;
+    }
+
+    .part-note-rich p {
+      margin: 0;
+    }
+
+    .part-note-rich ul {
+      margin: 0;
+      padding-left: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.22rem;
+    }
+
+    .part-note-rich strong {
+      color: var(--ink);
+      font-weight: 600;
     }
 
     .topic-index {
@@ -3666,22 +3695,114 @@
         };
       }
 
-      function parseJsonSafe(rawText) {
-        const trimmed = String(rawText || '').trim();
+      function repairTruncatedJson(str) {
+        const start = str.indexOf('{');
+        if (start < 0) return null;
+        let text = str.slice(start);
+
+        function tryClose(candidate) {
+          const stack = [];
+          let inString = false;
+          let escaped = false;
+
+          for (let i = 0; i < candidate.length; i++) {
+            const ch = candidate[i];
+            if (inString) {
+              if (escaped) {
+                escaped = false;
+              } else if (ch === '\\') {
+                escaped = true;
+              } else if (ch === '"') {
+                inString = false;
+              }
+              continue;
+            }
+            if (ch === '"') {
+              inString = true;
+            } else if (ch === '{') {
+              stack.push('}');
+            } else if (ch === '[') {
+              stack.push(']');
+            } else if ((ch === '}' || ch === ']') && stack.length && stack[stack.length - 1] === ch) {
+              stack.pop();
+            }
+          }
+
+          let fixed = candidate;
+          if (inString) {
+            if (escaped) fixed = fixed.slice(0, -1);
+            fixed += '"';
+          }
+          // Strip trailing dangling commas, colons, or partial unquoted literals
+          fixed = fixed.replace(/,\s*([}\]])/g, '$1');
+          fixed = fixed.replace(/[,:\s]+$/, '');
+          fixed = fixed.replace(/,\s*(?=[}\]]|$)/g, '');
+          while (stack.length) {
+            fixed += stack.pop();
+          }
+          // Final trailing-comma cleanup inside closed containers
+          fixed = fixed.replace(/,\s*([}\]])/g, '$1');
+          return JSON.parse(fixed);
+        }
+
+        // First direct close attempt
+        try {
+          return tryClose(text);
+        } catch {
+          // Strip trailing incomplete key/value back to previous safe comma iteratively
+          let cursor = text;
+          for (let tries = 0; tries < 20; tries++) {
+            const lastComma = cursor.lastIndexOf(',');
+            if (lastComma <= 0) break;
+            cursor = cursor.slice(0, lastComma);
+            try {
+              return tryClose(cursor);
+            } catch {
+              continue;
+            }
+          }
+        }
+        return null;
+      }
+
+      function parseJsonSafe(rawText, finishReason = '') {
+        let trimmed = String(rawText || '').trim();
+        // Strip leading/trailing markdown code fences (even if closing fence is missing due to truncation)
+        trimmed = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
         try {
           return JSON.parse(trimmed);
         } catch {
-          const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-          if (fenceMatch && fenceMatch[1]) {
-            return JSON.parse(fenceMatch[1].trim());
-          }
-          const firstBrace = trimmed.indexOf('{');
-          const lastBrace = trimmed.lastIndexOf('}');
-          if (firstBrace >= 0 && lastBrace > firstBrace) {
-            return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-          }
-          throw new Error('Could not parse structured JSON from Gemini response.');
+          // Ignore and try fallbacks
         }
+
+        // Clean stray ASCII control chars outside standard whitespace
+        const cleaned = trimmed.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+        try {
+          return JSON.parse(cleaned);
+        } catch {
+          // Ignore and try slice/repair
+        }
+
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          try {
+            return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+          } catch {
+            // Fall through to truncation repair
+          }
+        }
+
+        const repaired = repairTruncatedJson(cleaned);
+        if (repaired && typeof repaired === 'object') {
+          return repaired;
+        }
+
+        const meta = [];
+        if (finishReason) meta.push(`finishReason: ${finishReason}`);
+        meta.push(`length: ${trimmed.length} chars`);
+        throw new Error(`Could not parse structured JSON from Gemini response (${meta.join(', ')}).`);
       }
 
       function normalizeMom(raw, langCode = 'en') {
@@ -3773,7 +3894,7 @@
           systemInstruction = '',
           jsonSchema = null,
           thinkingLevel = '',
-          maxOutputTokens = 16384
+          maxOutputTokens = 65536
         } = options;
 
         const generationConfig = { maxOutputTokens };
@@ -4041,7 +4162,7 @@
                 {
                   systemInstruction: EXTRACTION_SYSTEM_PROMPT,
                   thinkingLevel: 'MEDIUM',
-                  maxOutputTokens: 16384
+                  maxOutputTokens: 65536
                 }
               );
 
@@ -4095,7 +4216,7 @@
             `Chronological extraction notes:\n\n${combinedNotes}`
           ].filter(Boolean);
 
-          const { response: genRes, usedModel, had404 } = await generateContentWithResilience(
+          const { response: genRes, usedModel: primaryUsedModel, had404 } = await generateContentWithResilience(
             model,
             [{ text: synthesisPromptLines.join('\n\n') }],
             apiKey,
@@ -4103,11 +4224,12 @@
             {
               systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
               jsonSchema: getMomResponseSchema(),
-              thinkingLevel: 'HIGH',
-              maxOutputTokens: 16384
+              thinkingLevel: 'MEDIUM',
+              maxOutputTokens: 65536
             }
           );
 
+          let usedModel = primaryUsedModel;
           usedModels.add(usedModel);
           if (had404 && usedModel !== model) {
             model = usedModel;
@@ -4120,13 +4242,61 @@
           }
 
           const genJson = await genRes.json();
+          const finishReason = genJson?.candidates?.[0]?.finishReason || '';
           const candidateText = extractCandidateText(genJson);
           if (!candidateText) {
-            const blockReason = genJson?.promptFeedback?.blockReason || genJson?.candidates?.[0]?.finishReason;
+            const blockReason = genJson?.promptFeedback?.blockReason || finishReason;
             throw new Error(`Gemini returned an empty response${blockReason ? ` (${blockReason})` : ''}.`);
           }
 
-          const parsedMom = normalizeMom(parseJsonSafe(candidateText), lang);
+          let rawParsed = null;
+          let needsRetry = false;
+          try {
+            rawParsed = parseJsonSafe(candidateText, finishReason);
+            if (finishReason === 'MAX_TOKENS' && (!rawParsed?.actionItems?.length || !rawParsed?.keyDiscussionPoints?.length)) {
+              needsRetry = true;
+            }
+          } catch {
+            needsRetry = true;
+          }
+
+          if (needsRetry) {
+            setStepperState('analyze', {
+              message: 'Synthesis output truncated — retrying with focused JSON pass…',
+              pct: 88,
+              badge: 'Retrying'
+            });
+            const retryPromptLines = [
+              ...synthesisPromptLines,
+              'IMPORTANT: Keep bullet points concise and crisp so the ENTIRE JSON object finishes cleanly without hitting output limits.'
+            ];
+            const { response: retryRes, usedModel: retryModel } = await generateContentWithResilience(
+              usedModel,
+              [{ text: retryPromptLines.join('\n\n') }],
+              apiKey,
+              (msg, pct) => setStepperState('analyze', { message: msg, pct, badge: 'Retrying' }),
+              {
+                systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
+                jsonSchema: getMomResponseSchema(),
+                thinkingLevel: 'LOW',
+                maxOutputTokens: 65536
+              }
+            );
+            usedModel = retryModel;
+            usedModels.add(usedModel);
+            if (!retryRes.ok) {
+              throw await parseApiError(retryRes, 'Gemini MoM synthesis retry failed');
+            }
+            const retryJson = await retryRes.json();
+            const retryFinish = retryJson?.candidates?.[0]?.finishReason || '';
+            const retryText = extractCandidateText(retryJson);
+            if (!retryText) {
+              throw new Error(`Gemini returned an empty response on retry${retryFinish ? ` (${retryFinish})` : ''}.`);
+            }
+            rawParsed = parseJsonSafe(retryText, retryFinish);
+          }
+
+          const parsedMom = normalizeMom(rawParsed, lang);
           parsedMom.partNotes = state.files.map((f, idx) => ({
             partLabel: `Part ${idx + 1}/${totalFiles}`,
             fileName: f.name,
@@ -4226,6 +4396,67 @@
           col.appendChild(p);
         }
         return col;
+      }
+
+      function appendInlineFormattedText(parent, text) {
+        const str = String(text || '');
+        const regex = /\*\*([^*]+)\*\*/g;
+        let lastIdx = 0;
+        let match;
+        while ((match = regex.exec(str)) !== null) {
+          if (match.index > lastIdx) {
+            parent.appendChild(document.createTextNode(str.slice(lastIdx, match.index)));
+          }
+          const strong = document.createElement('strong');
+          strong.textContent = match[1];
+          parent.appendChild(strong);
+          lastIdx = regex.lastIndex;
+        }
+        if (lastIdx < str.length) {
+          parent.appendChild(document.createTextNode(str.slice(lastIdx)));
+        }
+      }
+
+      function renderNotesInto(container, markdownText) {
+        const lines = String(markdownText || '').split(/\r?\n/);
+        let activeList = null;
+        const flushList = () => { activeList = null; };
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) {
+            flushList();
+            continue;
+          }
+          if (/^-{3,}$/.test(line)) {
+            flushList();
+            continue;
+          }
+          const headingMatch = line.match(/^#{1,6}\s+(.+)$/);
+          if (headingMatch) {
+            flushList();
+            const h = document.createElement('p');
+            h.className = 'note-heading';
+            appendInlineFormattedText(h, headingMatch[1]);
+            container.appendChild(h);
+            continue;
+          }
+          const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+          if (bulletMatch) {
+            if (!activeList) {
+              activeList = document.createElement('ul');
+              container.appendChild(activeList);
+            }
+            const li = document.createElement('li');
+            appendInlineFormattedText(li, bulletMatch[1]);
+            activeList.appendChild(li);
+            continue;
+          }
+          flushList();
+          const p = document.createElement('p');
+          appendInlineFormattedText(p, line);
+          container.appendChild(p);
+        }
       }
 
       function renderMomDocument(mom, langCode, isDemo, usedModel = '') {
@@ -4479,10 +4710,10 @@
             const title = document.createElement('p');
             title.className = 'part-note-title';
             title.textContent = `${pn.partLabel || `Part ${idx + 1}`}${pn.fileName ? ` — ${pn.fileName}` : ''}`;
-            const pre = document.createElement('pre');
-            pre.className = 'part-note-pre';
-            pre.textContent = pn.notes;
-            block.append(title, pre);
+            const rich = document.createElement('div');
+            rich.className = 'part-note-rich';
+            renderNotesInto(rich, pn.notes);
+            block.append(title, rich);
             body.appendChild(block);
           });
           appendix.appendChild(body);
