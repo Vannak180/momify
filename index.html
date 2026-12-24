@@ -1996,7 +1996,7 @@
       <button type="button" class="key-pill" id="open-settings-btn" aria-haspopup="dialog" aria-controls="settings-dialog">
         <span class="status-dot" id="key-dot" aria-hidden="true"></span>
         <span id="key-pill-label">Connect API Key</span>
-        <span class="key-pill-model" id="key-pill-model">2.5 Flash</span>
+        <span class="key-pill-model" id="key-pill-model">3.8 Flash</span>
       </button>
     </div>
   </header>
@@ -2085,8 +2085,8 @@
             <h2 class="micro-label" id="model-label">Gemini Model</h2>
           </div>
           <div class="seg-track" id="model-pills" role="radiogroup" aria-labelledby="model-label">
-            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-model="gemini-2.5-flash">2.5 Flash</button>
-            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-model="gemini-2.5-pro">2.5 Pro</button>
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-model="gemini-3.8-flash">3.8 Flash</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-model="gemini-4-hydrogen">4 Hydrogen</button>
           </div>
         </section>
 
@@ -2271,8 +2271,10 @@
       <div class="field">
         <label for="model-select">Default Model</label>
         <select id="model-select" class="control">
-          <option value="gemini-2.5-flash">gemini-2.5-flash &mdash; Fast &amp; cost-effective</option>
-          <option value="gemini-2.5-pro">gemini-2.5-pro &mdash; Higher accuracy for complex meetings</option>
+          <option value="gemini-3.8-flash">gemini-3.8-flash &mdash; Fast &amp; recommended (Free Tier)</option>
+          <option value="gemini-4-hydrogen">gemini-4-hydrogen &mdash; Gemini 4 accuracy (Free Tier)</option>
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite &mdash; Ultra-fast &amp; lightweight</option>
+          <option value="gemini-2.5-flash">gemini-2.5-flash &mdash; Legacy (existing API users only)</option>
         </select>
       </div>
     </div>
@@ -2313,7 +2315,8 @@
       const STORAGE_KEYS = {
         apiKey: 'momify_api_key',
         model: 'momify_model',
-        language: 'momify_language'
+        language: 'momify_language',
+        modelMigrated: 'momify_model_migrated_v2'
       };
 
       const ALLOWED_EXTENSIONS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'webm', 'aac']);
@@ -2442,8 +2445,10 @@
       };
 
       const MODEL_SHORT = {
-        'gemini-2.5-flash': '2.5 Flash',
-        'gemini-2.5-pro': '2.5 Pro'
+        'gemini-3.8-flash': '3.8 Flash',
+        'gemini-4-hydrogen': '4 Hydrogen',
+        'gemini-3.5-flash-lite': '3.5 Lite',
+        'gemini-2.5-flash': '2.5 Flash'
       };
 
       // ============================================================
@@ -2885,13 +2890,25 @@
       function loadPreferences() {
         try {
           const savedKey = localStorage.getItem(STORAGE_KEYS.apiKey) || '';
-          const savedModel = localStorage.getItem(STORAGE_KEYS.model) || 'gemini-2.5-flash';
+          let savedModel = localStorage.getItem(STORAGE_KEYS.model) || 'gemini-3.8-flash';
           const savedLang = localStorage.getItem(STORAGE_KEYS.language) || 'en';
+
+          // One-time auto-upgrade from deprecated Gemini 2.5 models
+          if (!localStorage.getItem(STORAGE_KEYS.modelMigrated)) {
+            if (savedModel === 'gemini-2.5-pro') {
+              savedModel = 'gemini-4-hydrogen';
+              localStorage.setItem(STORAGE_KEYS.model, savedModel);
+            } else if (savedModel === 'gemini-2.5-flash') {
+              savedModel = 'gemini-3.8-flash';
+              localStorage.setItem(STORAGE_KEYS.model, savedModel);
+            }
+            localStorage.setItem(STORAGE_KEYS.modelMigrated, '1');
+          }
 
           if (savedKey) el.apiKeyInput.value = savedKey;
           const validModel = [...el.modelSelect.options].some((o) => o.value === savedModel)
             ? savedModel
-            : 'gemini-2.5-flash';
+            : (savedModel === 'gemini-2.5-pro' ? 'gemini-4-hydrogen' : 'gemini-3.8-flash');
           const validLang = [...el.languageSelect.options].some((o) => o.value === savedLang)
             ? savedLang
             : 'en';
@@ -3569,6 +3586,26 @@
         el.pipelineBadge.textContent = badge;
       }
 
+      async function callGenerateContent(targetModel, parts, apiKey) {
+        return fetch(
+          `${API_BASE}/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'x-goog-api-key': apiKey,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                responseSchema: getMomResponseSchema()
+              }
+            })
+          }
+        );
+      }
+
       async function runPipeline() {
         const apiKey = getApiKey();
         if (!apiKey) {
@@ -3577,7 +3614,7 @@
         }
         if (!state.files.length) return;
 
-        const model = el.modelSelect.value;
+        let model = el.modelSelect.value;
         const lang = el.languageSelect.value;
         const extraContext = el.contextInput.value.trim();
 
@@ -3600,24 +3637,30 @@
           for (let i = 0; i < state.files.length; i++) {
             const item = state.files[i];
             if (item.file.size > COMPRESSION_THRESHOLD) {
-              const result = await compressAudioItem(item, (patch) => {
-                Object.assign(item, patch);
-                renderQueue();
-                const overall = 5 + ((i + (patch.progress || 0) / 100) / state.files.length) * 30;
-                setStepperState('compress', {
-                  message: `Compressing ${i + 1}/${state.files.length}: ${item.name}`,
-                  pct: overall,
-                  badge: 'Compressing'
+              if (item.preparedBlob && item.compressedSize != null) {
+                item.status = 'compressed';
+                item.progress = 100;
+                item.statusText = `Cached ${item.encoder || 'MP3'}: ${formatBytes(item.originalSize)} → ${formatBytes(item.compressedSize)}`;
+              } else {
+                const result = await compressAudioItem(item, (patch) => {
+                  Object.assign(item, patch);
+                  renderQueue();
+                  const overall = 5 + ((i + (patch.progress || 0) / 100) / state.files.length) * 30;
+                  setStepperState('compress', {
+                    message: `Compressing ${i + 1}/${state.files.length}: ${item.name}`,
+                    pct: overall,
+                    badge: 'Compressing'
+                  });
                 });
-              });
-              item.preparedBlob = result.blob;
-              item.preparedMime = result.mimeType;
-              item.compressedName = result.name;
-              item.compressedSize = result.blob.size;
-              item.encoder = result.encoder;
-              item.status = 'compressed';
-              item.progress = 100;
-              item.statusText = `Compressed: ${formatBytes(item.originalSize)} → ${formatBytes(result.blob.size)}`;
+                item.preparedBlob = result.blob;
+                item.preparedMime = result.mimeType;
+                item.compressedName = result.name;
+                item.compressedSize = result.blob.size;
+                item.encoder = result.encoder;
+                item.status = 'compressed';
+                item.progress = 100;
+                item.statusText = `Compressed: ${formatBytes(item.originalSize)} → ${formatBytes(result.blob.size)}`;
+              }
             } else {
               item.preparedBlob = item.file;
               item.preparedMime = item.mimeType;
@@ -3638,7 +3681,7 @@
           });
 
           const parts = [];
-          let cumulativeInlineBytes = 0;
+          let cumulativeBase64Bytes = 0;
 
           for (let i = 0; i < state.files.length; i++) {
             const item = state.files[i];
@@ -3650,7 +3693,8 @@
               text: `Recording Part ${i + 1} of ${state.files.length} (chronological order) — Filename: "${item.name}"${item.compressedName && item.compressedName !== item.name ? ` (compressed as "${item.compressedName}")` : ''}`
             });
 
-            const canInline = blob.size <= MAX_INLINE_BYTES && (cumulativeInlineBytes + blob.size) <= MAX_INLINE_BYTES;
+            const estimatedBase64Bytes = Math.ceil(blob.size / 3) * 4;
+            const canInline = blob.size <= MAX_INLINE_BYTES && (cumulativeBase64Bytes + estimatedBase64Bytes) <= MAX_INLINE_BYTES;
             if (canInline) {
               item.status = 'uploading';
               item.progress = 55;
@@ -3658,7 +3702,7 @@
               renderQueue();
 
               const b64 = await blobToBase64(blob);
-              cumulativeInlineBytes += blob.size;
+              cumulativeBase64Bytes += estimatedBase64Bytes;
               parts.push({
                 inlineData: {
                   mimeType,
@@ -3719,32 +3763,33 @@
 
           parts.push({ text: promptLines.join('\n\n') });
 
-          const genRes = await fetch(
-            `${API_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-            {
-              method: 'POST',
-              headers: {
-                'x-goog-api-key': apiKey,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts }],
-                generationConfig: {
-                  temperature: 0.2,
-                  responseMimeType: 'application/json',
-                  responseSchema: getMomResponseSchema()
-                }
-              })
+          let genRes = await callGenerateContent(model, parts, apiKey);
+
+          if (genRes.status === 404 && model !== 'gemini-3.8-flash') {
+            model = 'gemini-3.8-flash';
+            syncModelPills(model);
+            try {
+              localStorage.setItem(STORAGE_KEYS.model, model);
+            } catch {
+              // ignore
             }
-          );
+            setStepperState('analyze', {
+              message: 'Model unavailable — switched to 3.8 Flash…',
+              pct: 80,
+              badge: 'Analyzing'
+            });
+            genRes = await callGenerateContent(model, parts, apiKey);
+          }
 
           if (!genRes.ok) {
             throw await parseApiError(genRes, 'Gemini MoM generation failed');
           }
 
           const genJson = await genRes.json();
-          const candidateText = genJson?.candidates?.[0]?.content?.parts
-            ?.map((p) => p.text || '')
+          const candidateParts = genJson?.candidates?.[0]?.content?.parts || [];
+          const candidateText = candidateParts
+            .filter((p) => !p.thought && typeof p.text === 'string')
+            .map((p) => p.text)
             .join('')
             .trim();
 

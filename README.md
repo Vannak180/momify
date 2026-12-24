@@ -59,8 +59,10 @@ Live Demo: **[https://vannak180.github.io/momify/](https://vannak180.github.io/m
 
 | Model | Best For |
 | --- | --- |
-| `gemini-2.5-flash` (default) | Fast, cost-effective transcription and structured MoM generation |
-| `gemini-2.5-pro` | Complex multi-speaker discussions, heavy code-switching, and deeper synthesis |
+| `gemini-3.8-flash` (default) | Fast, recommended transcription and structured MoM generation (Free Tier available) |
+| `gemini-4-hydrogen` | Gemini 4 accuracy for complex multi-speaker meetings and code-switching (Free Tier available) |
+| `gemini-3.5-flash-lite` | Ultra-fast, lightweight processing (available in Settings) |
+| `gemini-2.5-flash` (legacy) | Available in Settings for existing API users only (`gemini-2.5-pro` is deprecated by Google) |
 
 ---
 
